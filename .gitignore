@@ -1,0 +1,5 @@
+.cache/
+release/*.pdb
+release/*.idsig
+*.o
+*.res

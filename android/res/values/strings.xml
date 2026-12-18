@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Geck Remote</string>
+    <string name="title_remote">Пульт</string>
+    <string name="title_scan">Сканер QR-кода</string>
+    <string name="title_settings">Настройки</string>
+</resources>

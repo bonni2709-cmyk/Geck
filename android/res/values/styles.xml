@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="GeckTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#10151B</item>
+        <item name="android:colorPrimary">#1E7A55</item>
+        <item name="android:colorPrimaryDark">#0D1218</item>
+        <item name="android:colorAccent">#3DDC97</item>
+        <item name="android:statusBarColor">#0D1218</item>
+        <item name="android:navigationBarColor">#0D1218</item>
+    </style>
+</resources>
