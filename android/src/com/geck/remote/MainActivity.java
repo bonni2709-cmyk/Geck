@@ -116,7 +116,6 @@ public class MainActivity extends Activity implements ConnectionService.Observer
         LinearLayout.LayoutParams dp1 = Ui.matchWrap(0, Ui.dp(this, 8));
         dp1.topMargin = Ui.dp(this, 8);
         card.addView(statusDetail, dp1);
-        root.addView(card);
 
         // Connect methods
         scanBtn = Ui.button(this, "📷  Сканировать QR-код на ПК", Ui.ACCENT_DARK, 0xFFFFFFFF);

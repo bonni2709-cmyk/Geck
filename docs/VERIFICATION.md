@@ -13,7 +13,7 @@
   ole32, ADVAPI32, SHELL32), ресурсы: иконка (RT_ICON 1–7, RT_GROUP_ICON
   101), встроенный установщик ViGEmBus (RT_RCDATA 301).
 - `release/Geck.apk` — подписан (v1+v2+v3, `apksigner verify` — Verifies),
-  `aapt2 dump badging`: package `com.geck.remote`, versionCode 1,
+  `aapt2 dump badging`: package `com.geck.remote`, versionCode 2 (1.0.1),
   minSdk 21, targetSdk 33, launchable activity `MainActivity`, иконки всех
   плотностей, разрешения INTERNET/CAMERA/FOREGROUND_SERVICE и др.
   `classes.dex` собран D8 и содержит все классы приложения и встроенного
@@ -51,6 +51,23 @@
 - Логика UI-классов (`MainActivity`, `RemoteActivity`, `ScanActivity`,
   `SettingsActivity`, `RemoteView`, `ConnectionService`, `DeviceConfig`,
   `Ui`) собрана в dex; ошибок компиляции и типов нет.
+- Androguard 4.1.4: APK валиден, подписи v1/v2/v3, 314 классов в dex, все
+  2827 методов декодируются без ошибок, invoke-custom (Java 8+ desugaring)
+  отсутствует, все суперклассы находятся в dex или android.jar.
+
+**Исправленный баг запуска (версия 1.0.1)**
+- В `MainActivity.buildUi()` контейнер `card` (карточка статуса) добавлялся в `root`
+  дважды: `root.addView(card, cp)` и ниже ещё раз `root.addView(card)`. Android
+  бросает `IllegalStateException: The specified child already has a parent` на
+  втором вызове, поэтому версия 1.0.0 падала сразу при открытии (ещё до показа
+  экрана). Дублирующий вызов удалён; в dex пересобранной версии 1.0.1 метод
+  `buildUi` содержит 31 вызов `addView` вместо 32. Проверено, что это был
+  единственный дублирующий `addView` во всех activity (скрипт-проверка по
+  исходникам).
+- Дополнительно для Android 14+: в манифест добавлены `CHANGE_NETWORK_STATE` и
+  `CHANGE_WIFI_STATE` — без них foreground-сервис типа `connectedDevice`
+  формально не имеет всех требуемых разрешений (уведомление могло не
+  запускаться; само соединение при этом работало).
 
 ## Невозможно было проверить в этой среде
 
