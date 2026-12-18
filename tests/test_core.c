@@ -147,6 +147,30 @@ static void test_motion(void) {
     ax = 0; ay = 0;
     geck_mouse_delta(10.0f, -5.0f, 1.0f, &ax, &ay, &dx, &dy);
     CHECK(dx == 10 && dy == -5, "mouse delta basic");
+
+    /* Second joystick (turret rotation) maps to TURRET action bits */
+    geck_input_frame_clear(&f);
+    f.look_x = 0.8f;
+    k = geck_protanki_keys(&f);
+    CHECK((k & GECK_KEY_TURRET_RIGHT) && !(k & GECK_KEY_TURRET_LEFT), "turret stick right -> TURRET_RIGHT");
+    f.look_x = -0.8f;
+    k = geck_protanki_keys(&f);
+    CHECK((k & GECK_KEY_TURRET_LEFT) && !(k & GECK_KEY_TURRET_RIGHT), "turret stick left -> TURRET_LEFT");
+    f.look_x = 0.1f;
+    k = geck_protanki_keys(&f);
+    CHECK((k & (GECK_KEY_TURRET_LEFT | GECK_KEY_TURRET_RIGHT)) == 0, "turret stick deadzone");
+    f.look_x = 0.0f; f.keys = (uint32_t)(1u << 4);
+    k = geck_protanki_keys(&f);
+    CHECK((k & (1u << 4)) != 0, "explicit turret action bits preserved");
+
+    /* Gamepad abstract bits -> XUSB (XInput) button mask */
+    CHECK(geck_pad_buttons_to_xusb(GECK_PAD_A, 0) == 0x1000, "XUSB A");
+    CHECK(geck_pad_buttons_to_xusb(GECK_PAD_B | GECK_PAD_Y, 0) == (0x2000 | 0x8000), "XUSB B|Y");
+    CHECK(geck_pad_buttons_to_xusb(GECK_PAD_LB | GECK_PAD_RB, 0) == (0x0100 | 0x0200), "XUSB LB/RB");
+    CHECK(geck_pad_buttons_to_xusb(GECK_PAD_BACK | GECK_PAD_START | GECK_PAD_L3 | GECK_PAD_R3, 0) ==
+          (0x0020 | 0x0010 | 0x0040 | 0x0080), "XUSB back/start/L3/R3");
+    CHECK(geck_pad_buttons_to_xusb(0, 1 | 2 | 4 | 8) == 0x000F, "XUSB dpad directions");
+    CHECK(geck_pad_buttons_to_xusb(GECK_PAD_X, 4) == (0x4000 | 0x0004), "XUSB mixed");
 }
 
 static void test_protocol(void) {

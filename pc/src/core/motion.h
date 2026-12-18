@@ -1,7 +1,7 @@
 /*
  * Geck Remote - input-to-keys mapping core (shared between PC and unit tests).
  * Contains:
- *  - ProTanki profile: axis -> key states (WASD / Z,X,C / Space / 1..5 / Q,E / Tab)
+ *  - ProTanki profile: axis -> key states (WASD, turret stick -> TURRET actions)
  *  - Mouse mode: relative movement accumulation with sensitivity
  *  - Gamepad mode: axis normalization for the virtual X360 controller
  */
@@ -9,6 +9,7 @@
 #define GECK_MOTION_H
 
 #include <stdint.h>
+#include "proto.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -71,12 +72,20 @@ void geck_input_frame_clear(geck_input_frame *f);
 
 /*
  * ProTanki key mapping: given axes and explicit key bits, compute the final key
- * bitmask to inject. Movement axes map to W/S/A/D when |axis| > deadzone.
- * Turret axes are NOT auto-mapped to Z/X; the Android client sends explicit
- * TURRET_LEFT/TURRET_RIGHT bits from its turret buttons. This mirrors the game
- * which uses discrete key presses for the turret.
+ * bitmask to inject.
+ *  - Movement axes map to W/S/A/D when |axis| > 0.35 (digital keys).
+ *  - Turret rotation: an analog right stick (look_x) maps to
+ *    TURRET_LEFT / TURRET_RIGHT when |look_x| > 0.30, so ProTanki can be driven
+ *    with a second joystick instead of (or in addition to) the Z/X buttons.
+ *    The action bits are then resolved through the user's keymap on the PC.
  */
 uint32_t geck_protanki_keys(const geck_input_frame *f);
+
+/*
+ * Gamepad mode: map abstract pad bits (GECK_PAD_*) + dpad bits (1=up, 2=down,
+ * 4=left, 8=right) to the XUSB (Xbox 360 / XInput) wButtons mask.
+ */
+uint32_t geck_pad_buttons_to_xusb(uint32_t pad_bits, uint32_t dpad);
 
 /*
  * Gamepad mode: convert normalized axes (-1..1) into XInput-style int16 range,

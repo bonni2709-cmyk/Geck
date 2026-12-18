@@ -2,6 +2,21 @@
  * Geck Remote - minimal ViGEmBus client (direct IOCTL, based on the ViGEmClient
  * MIT-licensed API layout by Nefarius Software Solutions e.U.).
  * Uses dynamic loading of the ViGEm bus device interface so no DLL is needed.
+ *
+ * Flow (mirrors ViGEmClient 1.22):
+ *   SetupDiGetClassDevs(GUID_DEVINTERFACE_BUSENUM_VIGEM)
+ *   CreateFile(..., FILE_FLAG_OVERLAPPED)
+ *   IOCTL_VIGEM_CHECK_VERSION
+ *   per serial 1..64:
+ *     IOCTL_VIGEM_PLUGIN_TARGET
+ *     IOCTL_VIGEM_WAIT_DEVICE_READY  (kept pending until the PDO is operational;
+ *         unsupported on pre-1.17 drivers -> ERROR_INVALID_PARAMETER tolerated)
+ *   IOCTL_XUSB_SUBMIT_REPORT
+ *
+ * Without the WAIT_DEVICE_READY step the child PDO may not be ready to receive
+ * reports yet and every early submit fails with STATUS_ACCESS_DENIED (which
+ * ViGEmClient reports as VIGEM_ERROR_INVALID_TARGET) - the virtual pad then
+ * looks connected but ignores all input.
  */
 #include "vigem.h"
 #include <setupapi.h>
@@ -19,10 +34,11 @@ DEFINE_GUID(GECK_GUID_DEVINTERFACE_BUSENUM_VIGEM,
 #define GECK_BUSENUM_W_IOCTL(_index_) CTL_CODE(GECK_FILE_DEVICE_BUSENUM, _index_, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define GECK_IOCTL_VIGEM_BASE 0x801
 
-#define GECK_IOCTL_VIGEM_PLUGIN_TARGET   GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x000)
-#define GECK_IOCTL_VIGEM_UNPLUG_TARGET   GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x001)
-#define GECK_IOCTL_VIGEM_CHECK_VERSION   GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x002)
-#define GECK_IOCTL_XUSB_SUBMIT_REPORT    GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x201)
+#define GECK_IOCTL_VIGEM_PLUGIN_TARGET      GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x000)
+#define GECK_IOCTL_VIGEM_UNPLUG_TARGET      GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x001)
+#define GECK_IOCTL_VIGEM_CHECK_VERSION      GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x002)
+#define GECK_IOCTL_VIGEM_WAIT_DEVICE_READY  GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x003)
+#define GECK_IOCTL_XUSB_SUBMIT_REPORT       GECK_BUSENUM_W_IOCTL(GECK_IOCTL_VIGEM_BASE + 0x201)
 
 #define GECK_VIGEM_COMMON_VERSION 0x0001
 #define GECK_VIGEM_TARGET_X360 0
@@ -47,6 +63,11 @@ typedef struct {
 } geck_check_version;
 
 typedef struct {
+    ULONG Size;
+    ULONG SerialNo;
+} geck_wait_ready;
+
+typedef struct {
     USHORT wButtons;
     BYTE bLeftTrigger;
     BYTE bRightTrigger;
@@ -67,12 +88,54 @@ struct geck_vigem {
     HANDLE bus;
     ULONG serial;
     int attached;
+    int wait_ready_supported;
+    unsigned long submit_failures;
 };
 
-static int open_bus(HANDLE *out) {
+/*
+ * Overlapped DeviceIoControl helper. Returns 1 on success, 0 on failure and
+ * stores the Win32 error in *out_err (when non-NULL).
+ */
+static int ioctl_ov_timeout(HANDLE h, DWORD code, void *in, DWORD in_len,
+                            DWORD timeout_ms, DWORD *out_err) {
+    DWORD transferred = 0;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    BOOL ok = DeviceIoControl(h, code, in, in_len, NULL, 0, &transferred, &ov);
+    if (!ok) {
+        DWORD e = GetLastError();
+        if (e == ERROR_IO_PENDING) {
+            DWORD w = WaitForSingleObject(ov.hEvent, timeout_ms == 0 ? INFINITE : timeout_ms);
+            if (w == WAIT_OBJECT_0) {
+                if (GetOverlappedResult(h, &ov, &transferred, FALSE) != 0) {
+                    ok = TRUE;
+                    e = 0;
+                } else {
+                    e = GetLastError();
+                }
+            } else {
+                CancelIoEx(h, &ov);
+                e = (w == WAIT_TIMEOUT) ? ERROR_TIMEOUT : GetLastError();
+            }
+        }
+        if (!ok && out_err) *out_err = e;
+    }
+    if (ov.hEvent) CloseHandle(ov.hEvent);
+    return ok ? 1 : 0;
+}
+
+static int ioctl_ov(HANDLE h, DWORD code, void *in, DWORD in_len, DWORD *out_err) {
+    return ioctl_ov_timeout(h, code, in, in_len, 0, out_err);
+}
+
+static int open_bus(HANDLE *out, DWORD *out_err) {
     HDEVINFO set = SetupDiGetClassDevsW(&GECK_GUID_DEVINTERFACE_BUSENUM_VIGEM, NULL, NULL,
                                         DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (set == INVALID_HANDLE_VALUE) return -1;
+    if (set == INVALID_HANDLE_VALUE) {
+        if (out_err) *out_err = GetLastError();
+        return -1;
+    }
     int result = -1;
     SP_DEVICE_INTERFACE_DATA ifdata;
     memset(&ifdata, 0, sizeof(ifdata));
@@ -91,33 +154,26 @@ static int open_bus(HANDLE *out) {
                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED,
                                    NULL);
             if (h != INVALID_HANDLE_VALUE) {
-                /* check version synchronously-ish */
                 geck_check_version cv;
                 memset(&cv, 0, sizeof(cv));
                 cv.Size = sizeof(cv);
                 cv.Version = GECK_VIGEM_COMMON_VERSION;
-                DWORD transferred = 0;
-                OVERLAPPED ov;
-                memset(&ov, 0, sizeof(ov));
-                ov.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-                BOOL ok = DeviceIoControl(h, GECK_IOCTL_VIGEM_CHECK_VERSION, &cv, sizeof(cv), NULL, 0, &transferred, &ov);
-                if (!ok && GetLastError() == ERROR_IO_PENDING) {
-                    if (GetOverlappedResult(h, &ov, &transferred, TRUE) != 0) ok = TRUE;
-                }
-                if (ov.hEvent) CloseHandle(ov.hEvent);
-                if (ok) {
+                DWORD err = 0;
+                if (ioctl_ov(h, GECK_IOCTL_VIGEM_CHECK_VERSION, &cv, sizeof(cv), &err)) {
                     *out = h;
                     result = 0;
-                } else {
-                    CloseHandle(h);
+                    free(detail);
+                    break;
                 }
-                free(detail);
-                if (result == 0) break;
-                continue;
+                if (out_err) *out_err = err;
+                CloseHandle(h);
+            } else if (out_err) {
+                *out_err = GetLastError();
             }
         }
         free(detail);
     }
+    if (result != 0 && out_err && *out_err == 0) *out_err = ERROR_DEVICE_NOT_CONNECTED;
     SetupDiDestroyDeviceInfoList(set);
     return result;
 }
@@ -143,14 +199,21 @@ geck_vigem *geck_vigem_create(const char **err) {
     geck_vigem *v = (geck_vigem *)calloc(1, sizeof(geck_vigem));
     if (!v) { if (err) *err = "oom"; return NULL; }
     v->bus = INVALID_HANDLE_VALUE;
-    if (open_bus(&v->bus) != 0) {
+    DWORD err_code = 0;
+    if (open_bus(&v->bus, &err_code) != 0) {
         if (err) *err = "connect";
         free(v);
         return NULL;
     }
 
-    /* choose a free serial: try 1..64 like ViGEmClient does */
+    /*
+     * Try serials 1..64. For each serial: PLUGIN_TARGET, then
+     * WAIT_DEVICE_READY (tolerating ERROR_INVALID_PARAMETER on pre-1.17
+     * drivers, exactly like ViGEmClient does). Only accept a serial whose
+     * device actually became ready.
+     */
     ULONG serial = 0;
+    DWORD last_plug_err = 0;
     for (ULONG candidate = 1; candidate <= 64 && !serial; candidate++) {
         geck_plugin_target pt;
         memset(&pt, 0, sizeof(pt));
@@ -159,24 +222,40 @@ geck_vigem *geck_vigem_create(const char **err) {
         pt.TargetType = GECK_VIGEM_TARGET_X360;
         pt.VendorId = 0x045E;
         pt.ProductId = 0x028E;
-        DWORD transferred = 0;
-        OVERLAPPED ov;
-        memset(&ov, 0, sizeof(ov));
-        ov.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-        BOOL ok = DeviceIoControl(v->bus, GECK_IOCTL_VIGEM_PLUGIN_TARGET, &pt, sizeof(pt), NULL, 0, &transferred, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING) {
-            if (GetOverlappedResult(v->bus, &ov, &transferred, TRUE) != 0) ok = TRUE;
+        DWORD perr = 0;
+        if (!ioctl_ov(v->bus, GECK_IOCTL_VIGEM_PLUGIN_TARGET, &pt, sizeof(pt), &perr)) {
+            last_plug_err = perr;
+            continue;
         }
-        if (ov.hEvent) CloseHandle(ov.hEvent);
-        if (ok) {
+        geck_wait_ready wr;
+        memset(&wr, 0, sizeof(wr));
+        wr.Size = sizeof(wr);
+        wr.SerialNo = candidate;
+        DWORD werr = 0;
+        if (ioctl_ov_timeout(v->bus, GECK_IOCTL_VIGEM_WAIT_DEVICE_READY, &wr, sizeof(wr), 4000, &werr)) {
+            v->wait_ready_supported = 1;
             serial = candidate;
             break;
         }
+        if (werr == ERROR_INVALID_PARAMETER) {
+            /* ViGEmBus < 1.17: WAIT_DEVICE_READY does not exist; PLUGIN_TARGET is
+               synchronous on those versions, so the device is ready now. */
+            v->wait_ready_supported = 0;
+            serial = candidate;
+            break;
+        }
+        /* Device did not become ready: unplug and try the next serial slot. */
+        geck_unplug_target ut;
+        memset(&ut, 0, sizeof(ut));
+        ut.Size = sizeof(ut);
+        ut.SerialNo = candidate;
+        DWORD uerr = 0;
+        ioctl_ov(v->bus, GECK_IOCTL_VIGEM_UNPLUG_TARGET, &ut, sizeof(ut), &uerr);
     }
     if (!serial) {
         CloseHandle(v->bus);
         free(v);
-        if (err) *err = "plug_in";
+        if (err) *err = last_plug_err ? "plug_in" : "plug_in";
         return NULL;
     }
     v->serial = serial;
@@ -198,16 +277,28 @@ int geck_vigem_submit(geck_vigem *v, uint32_t buttons, uint8_t trig_l, uint8_t t
     sub.Report.sThumbLY = ly;
     sub.Report.sThumbRX = rx;
     sub.Report.sThumbRY = ry;
-    DWORD transferred = 0;
-    OVERLAPPED ov;
-    memset(&ov, 0, sizeof(ov));
-    ov.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-    BOOL ok = DeviceIoControl(v->bus, GECK_IOCTL_XUSB_SUBMIT_REPORT, &sub, sizeof(sub), NULL, 0, &transferred, &ov);
-    if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        if (GetOverlappedResult(v->bus, &ov, &transferred, TRUE) != 0) ok = TRUE;
+    DWORD err = 0;
+    int ok = ioctl_ov(v->bus, GECK_IOCTL_XUSB_SUBMIT_REPORT, &sub, sizeof(sub), &err);
+    if (!ok) {
+        v->submit_failures++;
+        /* STATUS_ACCESS_DENIED (5) right after plug-in: device still powering
+           up. Retry briefly rather than dropping the input. */
+        if (err == ERROR_ACCESS_DENIED) {
+            for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+                Sleep(5);
+                ok = ioctl_ov(v->bus, GECK_IOCTL_XUSB_SUBMIT_REPORT, &sub, sizeof(sub), &err);
+            }
+        }
     }
-    if (ov.hEvent) CloseHandle(ov.hEvent);
     return ok ? 0 : -1;
+}
+
+unsigned long geck_vigem_submit_failures(const geck_vigem *v) {
+    return v ? v->submit_failures : 0;
+}
+
+int geck_vigem_serial(const geck_vigem *v) {
+    return v ? (int)v->serial : 0;
 }
 
 void geck_vigem_destroy(geck_vigem *v) {
@@ -220,13 +311,8 @@ void geck_vigem_destroy(geck_vigem *v) {
             memset(&ut, 0, sizeof(ut));
             ut.Size = sizeof(ut);
             ut.SerialNo = v->serial;
-            DWORD transferred = 0;
-            OVERLAPPED ov;
-            memset(&ov, 0, sizeof(ov));
-            ov.hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-            BOOL ok = DeviceIoControl(v->bus, GECK_IOCTL_VIGEM_UNPLUG_TARGET, &ut, sizeof(ut), NULL, 0, &transferred, &ov);
-            if (!ok && GetLastError() == ERROR_IO_PENDING) GetOverlappedResult(v->bus, &ov, &transferred, TRUE);
-            if (ov.hEvent) CloseHandle(ov.hEvent);
+            DWORD uerr = 0;
+            ioctl_ov(v->bus, GECK_IOCTL_VIGEM_UNPLUG_TARGET, &ut, sizeof(ut), &uerr);
         }
         CloseHandle(v->bus);
         v->bus = INVALID_HANDLE_VALUE;

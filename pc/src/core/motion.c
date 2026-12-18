@@ -14,7 +14,30 @@ uint32_t geck_protanki_keys(const geck_input_frame *f) {
     if (f->move_y < -dz) k |= GECK_KEY_BACK;
     if (f->move_x > dz) k |= GECK_KEY_RIGHT;
     if (f->move_x < -dz) k |= GECK_KEY_LEFT;
+    /* Second joystick = turret rotation (analog stick -> held Z/X action). */
+    const float tdz = 0.30f;
+    if (f->look_x > tdz) k |= GECK_KEY_TURRET_RIGHT;
+    if (f->look_x < -tdz) k |= GECK_KEY_TURRET_LEFT;
     return k;
+}
+
+uint32_t geck_pad_buttons_to_xusb(uint32_t pad_bits, uint32_t dpad) {
+    uint32_t xb = 0;
+    if (pad_bits & GECK_PAD_A) xb |= 0x1000;
+    if (pad_bits & GECK_PAD_B) xb |= 0x2000;
+    if (pad_bits & GECK_PAD_X) xb |= 0x4000;
+    if (pad_bits & GECK_PAD_Y) xb |= 0x8000;
+    if (pad_bits & GECK_PAD_LB) xb |= 0x0100;
+    if (pad_bits & GECK_PAD_RB) xb |= 0x0200;
+    if (pad_bits & GECK_PAD_BACK) xb |= 0x0020;
+    if (pad_bits & GECK_PAD_START) xb |= 0x0010;
+    if (pad_bits & GECK_PAD_L3) xb |= 0x0040;
+    if (pad_bits & GECK_PAD_R3) xb |= 0x0080;
+    if (dpad & 1) xb |= 0x0001;
+    if (dpad & 2) xb |= 0x0002;
+    if (dpad & 4) xb |= 0x0004;
+    if (dpad & 8) xb |= 0x0008;
+    return xb;
 }
 
 int16_t geck_axis_to_s16(float v, float deadzone, int invert) {

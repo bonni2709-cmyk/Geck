@@ -74,6 +74,18 @@ public class CrossClient {
             catch (IOException e) { System.out.println("SOCK_ERR " + e.getMessage()); cs.failTransport(Protocol.FAIL_PEER_CLOSED, "io"); break; }
             if (cs.isFailed()) break;
 
+            if (ready[0] && scenario.equals("turret") && sentInputs < 8) {
+                long now = System.currentTimeMillis();
+                if (now - lastSend > 50) {
+                    lastSend = now;
+                    if (sentInputs == 0) cs.sendMode(Protocol.MODE_PROTANKI);
+                    // alternate turret stick right/left, then centred; movement via keys
+                    float lx = (sentInputs % 3 == 0) ? 0.9f : ((sentInputs % 3 == 1) ? -0.9f : 0.05f);
+                    int keys = (1 << KeyCodes.ACT_FORWARD);
+                    cs.sendInput(0, 0, lx, 0, 0, 0, 0, 0, keys, 0, 0);
+                    sentInputs++;
+                }
+            }
             if (ready[0] && scenario.equals("ok") && sentInputs < 8) {
                 long now = System.currentTimeMillis();
                 if (now - lastSend > 50) {
@@ -114,6 +126,10 @@ public class CrossClient {
         } else if (scenario.equals("tamper")) {
             boolean ok = failed[0] == Protocol.FAIL_BAD_FRAME || failed[0] == Protocol.FAIL_PEER_CLOSED;
             System.out.println("RESULT " + (ok ? "OK" : "FAIL") + " fail=" + failed[0]);
+            System.exit(ok ? 0 : 1);
+        } else if (scenario.equals("turret")) {
+            boolean ok = ready[0] && sentInputs >= 5;
+            System.out.println("RESULT " + (ok ? "OK" : "FAIL") + " sent=" + sentInputs);
             System.exit(ok ? 0 : 1);
         } else if (scenario.equals("byebye")) {
             System.out.println("RESULT OK");

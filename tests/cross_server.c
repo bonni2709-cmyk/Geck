@@ -22,8 +22,8 @@
 static int g_ready = 0, g_failed = 0, g_inputs = 0;
 static int g_fail_reason = 0;
 static char g_fail_detail[128];
-static float g_last_my, g_last_mx;
-static uint32_t g_last_keys = 0;
+static float g_last_my, g_last_mx, g_last_lx;
+static uint32_t g_last_keys = 0, g_last_protanki = 0;
 static int g_modes = 0, g_last_mode = -1;
 static int g_ping_sent = 0;
 static int g_keymap_ok = 0;
@@ -52,9 +52,10 @@ static void on_failed(void *u, int reason, const char *d) {
 static void on_input(void *u, const geck_input_frame *f) {
     (void)u;
     g_inputs++;
-    g_last_my = f->move_y; g_last_mx = f->move_x; g_last_keys = f->keys;
-    printf("INPUT #%d mx=%.2f my=%.2f keys=%u mdx=%.2f mb=%u dpad=%u\n", g_inputs,
-           f->move_x, f->move_y, f->keys, f->mouse_dx, f->mouse_buttons, f->dpad);
+    g_last_my = f->move_y; g_last_mx = f->move_x; g_last_lx = f->look_x; g_last_keys = f->keys;
+    g_last_protanki = geck_protanki_keys(f);
+    printf("INPUT #%d mx=%.2f my=%.2f lx=%.2f keys=%u mdx=%.2f mb=%u dpad=%u protanki=%u\n", g_inputs,
+           f->move_x, f->move_y, f->look_x, f->keys, f->mouse_dx, f->mouse_buttons, f->dpad, g_last_protanki);
     fflush(stdout);
 }
 static void on_mode(void *u, int mode) { (void)u; g_modes++; g_last_mode = mode; printf("MODE %d\n", mode); fflush(stdout); }
@@ -152,8 +153,8 @@ int main(int argc, char **argv) {
         printf("TAMPER_RESULT failed=%d reason=%d\n", g_failed, g_fail_reason);
         return (g_failed && g_fail_reason == GECK_FAIL_BAD_FRAME) ? 0 : 1;
     }
-    printf("SUMMARY ready=%d failed=%d inputs=%d modes=%d keymap=%d pong=%d last_my=%.2f last_mx=%.2f last_keys=%u\n",
-           g_ready, g_failed, g_inputs, g_modes, g_keymap_ok, g_pong, g_last_my, g_last_mx, g_last_keys);
+    printf("SUMMARY ready=%d failed=%d inputs=%d modes=%d keymap=%d pong=%d last_my=%.2f last_mx=%.2f last_keys=%u last_lx=%.2f last_protanki=%u\n",
+           g_ready, g_failed, g_inputs, g_modes, g_keymap_ok, g_pong, g_last_my, g_last_mx, g_last_keys, g_last_lx, g_last_protanki);
     if (g_ready && g_inputs >= 5 && g_modes >= 1 && g_keymap_ok && g_pong >= 1) return 0;
     return 1;
 }

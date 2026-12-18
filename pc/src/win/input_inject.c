@@ -136,31 +136,10 @@ void geck_apply_mouse(geck_input_state *st, const geck_input_frame *f) {
     if (f->keys & GECK_MOUSE_KEY_WHEEL_DOWN) mouse_event_wheel(-120);
 }
 
-static uint32_t dpad_to_xusb(uint32_t dpad) {
-    uint32_t b = 0;
-    if (dpad & 1) b |= 0x0001; /* XUSB_GAMEPAD_DPAD_UP */
-    if (dpad & 2) b |= 0x0002; /* DOWN */
-    if (dpad & 4) b |= 0x0004; /* LEFT */
-    if (dpad & 8) b |= 0x0008; /* RIGHT */
-    return b;
-}
-
 void geck_apply_gamepad(geck_input_state *st, const geck_input_frame *f,
                         geck_pad_submit_fn submit, void *user) {
-    /* Map abstract pad bits (GECK_PAD_*) to XUSB button mask. */
-    uint32_t b = f->keys;
-    uint32_t xb = 0;
-    if (b & GECK_PAD_A) xb |= 0x1000;
-    if (b & GECK_PAD_B) xb |= 0x2000;
-    if (b & GECK_PAD_X) xb |= 0x4000;
-    if (b & GECK_PAD_Y) xb |= 0x8000;
-    if (b & GECK_PAD_LB) xb |= 0x0100;
-    if (b & GECK_PAD_RB) xb |= 0x0200;
-    if (b & GECK_PAD_BACK) xb |= 0x0020;
-    if (b & GECK_PAD_START) xb |= 0x0010;
-    if (b & GECK_PAD_L3) xb |= 0x0040;
-    if (b & GECK_PAD_R3) xb |= 0x0080;
-    xb |= dpad_to_xusb(f->dpad);
+    /* Map abstract pad bits (GECK_PAD_*) + dpad to the XUSB button mask. */
+    uint32_t xb = geck_pad_buttons_to_xusb(f->keys, f->dpad);
 
     st->pad_buttons = xb;
     st->lx = geck_axis_to_s16(f->move_x, 0.08f, 0);

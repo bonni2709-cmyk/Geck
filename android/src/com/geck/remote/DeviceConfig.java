@@ -65,6 +65,19 @@ public final class DeviceConfig {
 
     public void resetKeymap() { sp.edit().remove("keymap").apply(); }
 
+    /**
+     * Per-mode/orientation control layout overrides. Format: "g=<global>;id=qx,qy,size;..."
+     * where qx/qy are fractions (0..1) of the usable view area and size is a radius
+     * multiplier. Key is e.g. "layout_0_L" (ProTanki, landscape).
+     */
+    public String layoutRaw(String key) {
+        return sp.getString(key, "");
+    }
+
+    public void setLayoutRaw(String key, String value) {
+        sp.edit().putString(key, value == null ? "" : value).apply();
+    }
+
     public boolean hasTarget() {
         return isValidHost(host()) && code().length() > 0;
     }

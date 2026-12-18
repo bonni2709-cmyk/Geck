@@ -121,10 +121,17 @@ static void net_input(void *user, geck_client *c, const geck_input_frame *f) {
             geck_apply_mouse(&g_input, f);
             break;
         case GECK_MODE_GAMEPAD: {
-            if (g_vigem_state == 1) {
+            if (g_vigem_state == 1 && g_vigem) {
                 geck_apply_gamepad(&g_input, f, NULL, NULL);
-                geck_vigem_submit(g_vigem, g_input.pad_buttons, g_input.trig_l, g_input.trig_r,
-                                  g_input.lx, g_input.ly, g_input.rx, g_input.ry);
+                int rc = geck_vigem_submit(g_vigem, g_input.pad_buttons, g_input.trig_l, g_input.trig_r,
+                                           g_input.lx, g_input.ly, g_input.rx, g_input.ry);
+                if (rc != 0) {
+                    static int reported = 0;
+                    if (reported < 3) {
+                        reported++;
+                        add_log("Геймпад: Windows не принял отчёт виртуального контроллера (повтор при следующем кадре)");
+                    }
+                }
             }
             break;
         }
@@ -158,11 +165,16 @@ static void net_mode(void *user, geck_client *c, int mode) {
             g_vigem = geck_vigem_create(&err);
             if (g_vigem) {
                 g_vigem_state = 1;
-                add_log("Геймпад: виртуальный Xbox 360 подключён (ViGEmBus)");
+                char okmsg[128];
+                snprintf(okmsg, sizeof(okmsg), "Геймпад: виртуальный Xbox 360 подключён (ViGEmBus, слот %d)", geck_vigem_serial(g_vigem));
+                add_log(okmsg);
+                geck_net_send_status(&g_net, c, "Геймпад: виртуальный Xbox 360 готов к работе.");
             } else {
                 g_vigem_state = -1;
                 snprintf(g_vigem_err, sizeof(g_vigem_err), "%s", err ? err : "error");
-                add_log("Геймпад: не удалось создать виртуальный контроллер (ViGEmBus)");
+                char emsg[256];
+                snprintf(emsg, sizeof(emsg), "Геймпад: не удалось создать виртуальный контроллер (ViGEmBus, код: %s). Попробуйте переустановить драйвер и перезагрузить ПК.", g_vigem_err);
+                add_log(emsg);
                 geck_net_send_status(&g_net, c, "\x01Не удалось создать виртуальный геймпад (ViGEmBus). Проверьте драйвер в окне ПК.");
             }
         } else {
@@ -267,7 +279,10 @@ static void update_ui_state(void) {
     HWND st = GetDlgItem(g_hwnd, IDC_STATIC_DRV);
     if (st) {
         wchar_t text[512];
-        if (g_driver_installed) swprintf(text, 511, L"ViGEmBus: установлен. Виртуальный геймпад готов к использованию.");
+        if (g_driver_installed && g_vigem_state == 1)
+            swprintf(text, 511, L"ViGEmBus: установлен. Виртуальный геймпад активен (слот %d): он уже виден в Windows как Xbox 360 Controller.", geck_vigem_serial(g_vigem));
+        else if (g_driver_installed)
+            swprintf(text, 511, L"ViGEmBus: установлен. Виртуальный геймпад создаётся при включении режима «Геймпад» на телефоне.");
         else swprintf(text, 511, L"ViGEmBus: не установлен. Для режима «Геймпад» нужен драйвер (нажмите кнопку выше — Windows запросит подтверждение).");
         SetWindowTextW(st, text);
     }
