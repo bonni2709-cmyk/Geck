@@ -52,7 +52,7 @@ public class ConnectionService extends Service {
 
     private static volatile ConnectionService sInstance;
     private static final List<Observer> sObservers = new ArrayList<Observer>();
-    private static int sLastRttMs = 0;
+    private static volatile int sLastRttMs = 0;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object lock = new Object();
@@ -77,7 +77,11 @@ public class ConnectionService extends Service {
     private volatile String lastServerStatus = null;
 
     private Thread ioThread;
+    private Thread writeThread;
     private Socket socket;
+    /** Wakes the writer thread immediately: new bytes are queued for the socket. */
+    private final Object txSignal = new Object();
+    private volatile boolean txWake = false;
 
     // Static accessors for activities (no binding ceremony needed) ----------------
 
@@ -213,6 +217,14 @@ public class ConnectionService extends Service {
 
     // Input API (UI thread) -------------------------------------------------------
 
+    /** Immediately wakes the socket writer so queued bytes go out without delay. */
+    private void notifyTx() {
+        synchronized (txSignal) {
+            txWake = true;
+            txSignal.notifyAll();
+        }
+    }
+
     public void setMode(int m) {
         synchronized (lock) {
             mode = m;
@@ -220,34 +232,42 @@ public class ConnectionService extends Service {
         }
         ClientSession cs = session;
         if (cs != null) cs.sendMode(m);
+        notifyTx();
     }
 
     public void setMove(float x, float y) {
         synchronized (lock) { axes[0] = x; axes[1] = y; inputDirty = true; }
+        if (x != 0 || y != 0) notifyTx();
     }
 
     public void setLook(float x, float y) {
         synchronized (lock) { axes[2] = x; axes[3] = y; inputDirty = true; }
+        if (x != 0 || y != 0) notifyTx();
     }
 
     public void setMouseDelta(float dx, float dy) {
         synchronized (lock) { axes[4] += dx; axes[5] += dy; inputDirty = true; }
+        notifyTx();
     }
 
     public void setKeys(int k) {
         synchronized (lock) { keys = k; inputDirty = true; }
+        notifyTx();
     }
 
     public void setButtons(int b) {
         synchronized (lock) { buttons = b; inputDirty = true; }
+        notifyTx();
     }
 
     public void setTriggers(float l, float r) {
         synchronized (lock) { triggers[0] = l; triggers[1] = r; inputDirty = true; }
+        notifyTx();
     }
 
     public void setDpad(int d) {
         synchronized (lock) { dpad = d; inputDirty = true; }
+        notifyTx();
     }
 
     /** Releases every key/button/stick. Called on link loss and when leaving remote screen. */
@@ -257,6 +277,7 @@ public class ConnectionService extends Service {
         if (cs != null && cs.isReady()) {
             cs.sendInput(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         }
+        notifyTx();
     }
 
     private void resetInputLocked() {
@@ -267,6 +288,7 @@ public class ConnectionService extends Service {
     }
 
     public int currentMode() { return mode; }
+    public int lastRttMs() { return sLastRttMs; }
 
     // Internal connection loop ----------------------------------------------------
 
@@ -326,7 +348,7 @@ public class ConnectionService extends Service {
             }
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
-            sock.setSoTimeout(100);
+            sock.setSoTimeout(250);
             socket = sock;
             if (stopRequested) { closeQuietly(sock); return; }
 
@@ -338,15 +360,18 @@ public class ConnectionService extends Service {
                     cs.sendMode(mode);
                     cs.sendKeymap(currentKeymap());
                     cs.sendPing((int) System.currentTimeMillis());
+                    notifyTx();
                 }
                 public void onFailed(int reason, String detail) {
                     failReason = reason;
                     failDetail = detail == null ? "" : detail;
                 }
                 public void onPong(int echo, int serverTime) {
-                    int rtt = (int) (System.currentTimeMillis() - (echo & 0xffffffffL));
-                    if (rtt >= 0 && rtt < 60000) {
-                        sLastRttMs = rtt;
+                    long nowLow = System.currentTimeMillis() & 0xffffffffL;
+                    long echoLow = echo & 0xffffffffL;
+                    long elapsed = (nowLow - echoLow) & 0xffffffffL;
+                    if (elapsed < 60000L) {
+                        sLastRttMs = (int) elapsed;
                     }
                 }
                 public void onStatus(final int level, final String text) {
@@ -365,71 +390,71 @@ public class ConnectionService extends Service {
             cs.startPairing(code, deviceName);
             setStateInternal(ST_HANDSHAKING, statusText());
 
-            OutputStream out = sock.getOutputStream();
-            InputStream in = sock.getInputStream();
-            byte[] buf = new byte[4096];
-            long lastRx = System.currentTimeMillis();
-            long lastSend = 0;
-            long lastPing = System.currentTimeMillis();
+            final OutputStream out = sock.getOutputStream();
+            final InputStream in = sock.getInputStream();
 
-            while (!stopRequested) {
-                // 1. push pending session bytes
-                int n;
-                while ((n = cs.takeTx(buf, buf.length)) > 0) {
-                    out.write(buf, 0, n);
+            /*
+             * Two dedicated threads:
+             *  - reader: blocks on in.read() (returns as soon as bytes arrive) and
+             *    feeds the session; it never delays outgoing input.
+             *  - writer: coalesces the latest input state every few ms and writes
+             *    immediately, waking up on txSignal instead of sleeping.
+             * Previously both directions shared one loop that slept in read() for up
+             * to 100 ms per iteration, which added up to ~100 ms of input lag.
+             */
+            final long[] lastRxRef = new long[]{System.currentTimeMillis()};
+            writeThread = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        runWriter(cs, out);
+                    } catch (IOException e) {
+                        cs.failTransport(Protocol.FAIL_PEER_CLOSED, "socket");
+                    }
                 }
+            }, "geck-tx");
+            writeThread.setDaemon(true);
+            writeThread.start();
 
-                // 2. read whatever is available (short timeout)
+            byte[] buf = new byte[4096];
+            while (!stopRequested) {
                 try {
-                    int r = in.read(buf);
+                    int r;
+                    try {
+                        r = in.read(buf);
+                    } catch (SocketTimeoutException te) {
+                        r = 0;
+                    }
                     if (r < 0) {
                         cs.failTransport(Protocol.FAIL_PEER_CLOSED, "eof");
                         break;
                     }
                     if (r > 0) {
-                        lastRx = System.currentTimeMillis();
+                        lastRxRef[0] = System.currentTimeMillis();
                         cs.feed(buf, r);
                     }
-                } catch (SocketTimeoutException ignored) {
                 } catch (IOException e) {
                     cs.failTransport(Protocol.FAIL_PEER_CLOSED, "socket");
                     break;
                 }
                 if (cs.isFailed()) break;
-
                 long now = System.currentTimeMillis();
                 if (cs.isReady()) {
-                    if (now - lastRx > 6000) {
+                    if (now - lastRxRef[0] > 6000) {
                         cs.failTransport(Protocol.FAIL_TIMEOUT, "idle_timeout");
                         break;
                     }
-                    if (now - lastPing >= 1000) {
-                        lastPing = now;
-                        cs.sendPing((int) now);
-                    }
-                    float mx, my, lx, ly, mdx, mdy, tl, tr;
-                    int k, b, d, m;
-                    boolean dirty;
-                    synchronized (lock) {
-                        mx = axes[0]; my = axes[1]; lx = axes[2]; ly = axes[3];
-                        mdx = axes[4]; mdy = axes[5];
-                        axes[4] = 0; axes[5] = 0;
-                        tl = triggers[0]; tr = triggers[1];
-                        k = keys; b = buttons; d = dpad; m = mode;
-                        dirty = inputDirty;
-                        inputDirty = false;
-                    }
-                    // 20-50 Hz when actively changing, otherwise periodic keepalive
-                    if (dirty || mdx != 0 || mdy != 0 || now - lastSend >= 250) {
-                        lastSend = now;
-                        cs.sendInput(mx, my, lx, ly, mdx, mdy, tl, tr, k, b, d);
-                    }
-                } else if (now - lastPing >= 200) {
-                    lastPing = now;
-                    // keep-alive ping also during handshake (server tolerates it after ready only)
+                } else if (now - lastRxRef[0] > 5000) {
+                    // handshake stalled
+                    cs.failTransport(Protocol.FAIL_TIMEOUT, "handshake_timeout");
+                    break;
                 }
-
-                try { Thread.sleep(8); } catch (InterruptedException ignored) { break; }
+            }
+            txWake = true;
+            synchronized (txSignal) { txSignal.notifyAll(); }
+            Thread wt = writeThread;
+            writeThread = null;
+            if (wt != null && wt != Thread.currentThread()) {
+                try { wt.join(400); } catch (InterruptedException ignored) { }
             }
 
             // flush any final bytes (e.g. BYE) before closing
@@ -462,6 +487,72 @@ public class ConnectionService extends Service {
         }
     }
 
+    /** Dedicated socket writer: wakes on txSignal, coalesces input, sends it at once. */
+    private void runWriter(ClientSession cs, OutputStream out) throws IOException {
+        byte[] buf = new byte[4096];
+        long lastSend = 0;
+        long lastPing = System.currentTimeMillis();
+        while (!stopRequested && !cs.isFailed()) {
+            // 1. always drain queued handshake / control bytes first
+            int n;
+            while ((n = cs.takeTx(buf, buf.length)) > 0) {
+                out.write(buf, 0, n);
+                out.flush();
+            }
+
+            long now = System.currentTimeMillis();
+            if (cs.isReady()) {
+                if (now - lastPing >= 1000) {
+                    lastPing = now;
+                    cs.sendPing((int) now);
+                }
+                float mx, my, lx, ly, mdx, mdy, tl, tr;
+                int k, b, d;
+                boolean dirty;
+                synchronized (lock) {
+                    mx = axes[0]; my = axes[1]; lx = axes[2]; ly = axes[3];
+                    mdx = axes[4]; mdy = axes[5];
+                    axes[4] = 0; axes[5] = 0;
+                    tl = triggers[0]; tr = triggers[1];
+                    k = keys; b = buttons; d = dpad;
+                    dirty = inputDirty;
+                    inputDirty = false;
+                }
+                // Send as soon as the state changed (no artificial 20 ms cadence);
+                // repeat a keepalive every 250 ms when idle.
+                if (dirty || mdx != 0 || mdy != 0 || now - lastSend >= 250) {
+                    lastSend = now;
+                    cs.sendInput(mx, my, lx, ly, mdx, mdy, tl, tr, k, b, d);
+                    while ((n = cs.takeTx(buf, buf.length)) > 0) {
+                        out.write(buf, 0, n);
+                        out.flush();
+                    }
+                }
+                // Wait for a nudge from the UI thread or until the next 5 ms tick.
+                synchronized (txSignal) {
+                    if (!txWake) {
+                        try { txSignal.wait(5); } catch (InterruptedException ignored) { break; }
+                    }
+                    txWake = false;
+                }
+            } else {
+                // handshake phase: push bytes as they appear, poll every 2 ms
+                synchronized (txSignal) {
+                    if (!txWake) {
+                        try { txSignal.wait(2); } catch (InterruptedException ignored) { break; }
+                    }
+                    txWake = false;
+                }
+            }
+        }
+        // final flush
+        try {
+            int n;
+            while ((n = cs.takeTx(buf, buf.length)) > 0) { out.write(buf, 0, n); }
+            out.flush();
+        } catch (IOException ignored) { }
+    }
+
     private static void flushSession(ClientSession cs, Socket sock) throws IOException {
         byte[] b = new byte[2048];
         OutputStream out = sock.getOutputStream();
@@ -479,7 +570,7 @@ public class ConnectionService extends Service {
     /** Sends a freshly edited keymap to the PC (effective immediately if connected). */
     public void pushKeymap(int[] map) {
         ClientSession cs = session;
-        if (cs != null && cs.isReady()) cs.sendKeymap(map);
+        if (cs != null && cs.isReady()) { cs.sendKeymap(map); notifyTx(); }
     }
 
     private static void closeQuietly(Socket s) {

@@ -83,6 +83,7 @@ public class RemoteView extends View {
     private static final int T_TRIG_R = 6;
     private static final int T_PAD = 7;
     private static final int T_EDIT = 8;
+    private static final int T_PINCH = 9;       // ProTanki pinch-to-camera-zoom; never drives a stick
 
     private static final int MAX_PTR = 12;
     private static final float TOPBAR_DP = 50f;   // top overlay bar kept clear of controls
@@ -132,6 +133,21 @@ public class RemoteView extends View {
     private float mouseAccumX = 0, mouseAccumY = 0;
     private float mouseSensitivity = 1.0f;
     private boolean wheelSentUp = false, wheelSentDown = false;
+    private int pinchA = -1, pinchB = -1;
+    private float pinchLastDistance = 0f;
+    private float pinchAccum = 0f;
+    private int pinchDirection = 0;
+    private final Runnable releasePinchZoom = new Runnable() {
+        public void run() {
+            int bit = pinchDirection > 0 ? (1 << KeyCodes.ACT_CAM_DOWN)
+                    : (pinchDirection < 0 ? (1 << KeyCodes.ACT_CAM_UP) : 0);
+            if (bit != 0) {
+                heldKeys &= ~bit;
+                pinchDirection = 0;
+                pushState();
+            }
+        }
+    };
 
     private Listener listener;
     private LayoutListener layoutListener;
@@ -139,7 +155,7 @@ public class RemoteView extends View {
     private final Runnable ticker = new Runnable() {
         public void run() {
             tick();
-            if (isAttachedToWindow()) postDelayed(this, 16);
+            if (isAttachedToWindow()) postDelayed(this, 8);
         }
     };
 
@@ -349,7 +365,7 @@ public class RemoteView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        postDelayed(ticker, 16);
+        postDelayed(ticker, 8);
     }
 
     @Override
@@ -615,6 +631,19 @@ public class RemoteView extends View {
     private void releasePtr(int slot) {
         if (slot < 0) return;
         int t = ptrTarget[slot];
+        if (t == T_PINCH) {
+            int other = slot == pinchA ? pinchB : pinchA;
+            if (other >= 0 && other < MAX_PTR && ptrId[other] != -1) {
+                ptrTarget[other] = T_NONE;
+            }
+            clearPinchState();
+            ptrTarget[slot] = T_NONE;
+            ptrId[slot] = -1;
+            ptrIdx[slot] = -1;
+            pushState();
+            invalidate();
+            return;
+        }
         if (t == T_EDIT) {
             Ctl c = (ptrIdx[slot] >= 0 && ptrIdx[slot] < controls.size()) ? controls.get(ptrIdx[slot]) : null;
             if (c != null) saveLayout();
@@ -677,6 +706,7 @@ public class RemoteView extends View {
         heldKeys = 0; heldMouseButtons = 0; heldDpad = 0; trigLX = trigRX = 0;
         mouseAccumX = mouseAccumY = 0;
         wheelSentUp = wheelSentDown = false;
+        clearPinchState();
         for (int i = 0; i < controls.size(); i++) controls.get(i).down = false;
         if (!editMode) pushState();
         invalidate();
@@ -690,6 +720,7 @@ public class RemoteView extends View {
         heldKeys = 0; heldMouseButtons = 0; heldDpad = 0; trigLX = trigRX = 0;
         mouseAccumX = mouseAccumY = 0;
         wheelSentUp = wheelSentDown = false;
+        clearPinchState();
         invalidate();
     }
 
@@ -746,6 +777,66 @@ public class RemoteView extends View {
         return super.performClick();
     }
 
+    /** Start a two-finger zoom only when both ProTanki touches are on empty map space. */
+    private void tryStartPinch(int slot) {
+        if (mode != Protocol.MODE_PROTANKI || editMode || slot < 0 || ptrTarget[slot] != T_NONE
+                || ptrY[slot] < usableTop + dp(TOPBAR_DP)) return;
+        if (pinchA >= 0 || pinchB >= 0) return;
+        for (int i = 0; i < MAX_PTR; i++) {
+            if (i == slot || ptrId[i] < 0 || ptrTarget[i] != T_NONE) continue;
+            if (ptrY[i] < usableTop + dp(TOPBAR_DP)) continue;
+            pinchA = i;
+            pinchB = slot;
+            ptrTarget[i] = T_PINCH;
+            ptrTarget[slot] = T_PINCH;
+            pinchLastDistance = pointerDistance(i, slot);
+            invalidate();
+            return;
+        }
+    }
+
+    private float pointerDistance(int a, int b) {
+        float dx = ptrX[a] - ptrX[b];
+        float dy = ptrY[a] - ptrY[b];
+        return (float) Math.sqrt(dx * dx + dy * dy);
+    }
+
+    private void updatePinchGesture() {
+        if (pinchA < 0 || pinchB < 0 || ptrId[pinchA] < 0 || ptrId[pinchB] < 0) return;
+        float distance = pointerDistance(pinchA, pinchB);
+        float delta = distance - pinchLastDistance;
+        pinchLastDistance = distance;
+        pinchAccum += delta;
+        float threshold = dp(28);
+        if (Math.abs(pinchAccum) < threshold) return;
+        int direction = pinchAccum > 0 ? 1 : -1;
+        pinchAccum -= direction * threshold;
+        // Spread fingers (distance grows) moves camera closer; pinch inward moves it out.
+        // ProTanki's default Q/E camera bindings are available even in keyboard mode.
+        if (pinchDirection != 0 && pinchDirection != direction) {
+            int oldBit = 1 << (pinchDirection > 0 ? KeyCodes.ACT_CAM_DOWN : KeyCodes.ACT_CAM_UP);
+            heldKeys &= ~oldBit;
+        }
+        int action = direction > 0 ? KeyCodes.ACT_CAM_DOWN : KeyCodes.ACT_CAM_UP;
+        heldKeys |= 1 << action;
+        pinchDirection = direction;
+        pushState();
+        removeCallbacks(releasePinchZoom);
+        postDelayed(releasePinchZoom, 75);
+    }
+
+    private void clearPinchState() {
+        removeCallbacks(releasePinchZoom);
+        if (pinchDirection != 0) {
+            int bit = 1 << (pinchDirection > 0 ? KeyCodes.ACT_CAM_DOWN : KeyCodes.ACT_CAM_UP);
+            heldKeys &= ~bit;
+            pinchDirection = 0;
+        }
+        pinchA = pinchB = -1;
+        pinchLastDistance = 0f;
+        pinchAccum = 0f;
+    }
+
     private void pointerDown(int slot, float x, float y) {
         if (editMode) {
             Ctl hit = findCtlAt(x, y);
@@ -766,7 +857,11 @@ public class RemoteView extends View {
             return;
         }
         Ctl hit = findCtlAt(x, y);
-        if (hit == null) return;
+        if (hit == null) {
+            ptrTarget[slot] = T_NONE;
+            tryStartPinch(slot);
+            return;
+        }
         int ci = indexOfCtl(hit);
         ptrIdx[slot] = ci;
         switch (hit.kind) {
@@ -865,6 +960,9 @@ public class RemoteView extends View {
         } else if (t == T_STICK_L || t == T_STICK_R) {
             updateStickFromPtr(slot);
             invalidate();
+        } else if (t == T_PINCH) {
+            updatePinchGesture();
+            invalidate();
         } else if (t == T_PAD) {
             float dx = x - ptrLastX[slot];
             float dy = y - ptrLastY[slot];
@@ -922,6 +1020,9 @@ public class RemoteView extends View {
         float nx = 0, ny = 0;
         if (dist > dz) {
             float scale = Math.min(1.0f, (dist - dz) / (maxR - dz));
+            // Slightly softer response near center reduces jitter and makes small
+            // turret/movement adjustments easier without adding input delay.
+            scale = (float) Math.pow(scale, 1.12);
             float inv = dist > 0 ? 1.0f / dist : 0;
             nx = dx * inv * scale;
             ny = dy * inv * scale;

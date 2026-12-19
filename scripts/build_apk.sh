@@ -19,7 +19,10 @@ NDK="$ROOT/.cache/py/android-ndk-r25c"
 ANDROID="$ROOT/android"
 BUILD="$ROOT/.cache/build_apk"
 OUT="${1:-$ROOT/release/Geck.apk}"
-KS="$BUILD/geck.jks"
+# Keep the local development signing key outside BUILD because BUILD is recreated.
+# The private key is intentionally ignored/not committed; copy it into this cache
+# once so consecutive local builds retain the same APK signer.
+KS="$ROOT/.cache/geck-signing/geck.jks"
 KSPASS="geckremote"
 
 log() { echo "==> $*"; }
@@ -37,8 +40,8 @@ log "aapt2 link"
   --java "$BUILD/gen" \
   --min-sdk-version 21 \
   --target-sdk-version 33 \
-  --version-code 3 \
-  --version-name 1.0.2 \
+  --version-code 4 \
+  --version-name 1.0.3 \
   -o "$BUILD/base.apk" \
   "$BUILD/res_compiled/res.zip"
 
@@ -65,7 +68,8 @@ log "zipalign"
 LD_LIBRARY_PATH="$T/jars" "$ZIPALIGN" -f -p 4 "$BUILD/base.apk" "$BUILD/aligned.apk"
 
 if [ ! -f "$KS" ]; then
-  log "generate signing key"
+  log "generate signing key (first build only)"
+  mkdir -p "$(dirname "$KS")"
   "$KEYTOOL" -genkeypair -keystore "$KS" -storepass "$KSPASS" -keypass "$KSPASS" \
     -alias geck -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Geck Remote, O=Geck, C=RU" >/dev/null 2>&1
@@ -78,10 +82,10 @@ log "apksigner sign"
   --out "$OUT" "$BUILD/aligned.apk"
 
 log "apksigner verify"
-"$JAVA" -jar "$APKSIGNER" verify --verbose --print-certs "$OUT" | head -20
+"$JAVA" -jar "$APKSIGNER" verify --verbose --print-certs "$OUT" | sed -n "1,20p"
 
 log "badging"
-"$AAPT2" dump badging "$OUT" | head -20
+"$AAPT2" dump badging "$OUT" | sed -n "1,20p"
 
 echo "Built: $OUT"
 ls -la "$OUT"

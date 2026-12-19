@@ -570,7 +570,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_font_big = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
             ReleaseDC(hwnd, hdc);
 
-            SetTimer(hwnd, ID_TIMER_POLL, 10, NULL);
+            SetTimer(hwnd, ID_TIMER_POLL, 5, NULL);
 
             add_log("Geck Remote запущен. Порт TCP 47891.");
             add_log("Если Windows покажет окно брандмауэра — нажмите «Разрешить доступ».");

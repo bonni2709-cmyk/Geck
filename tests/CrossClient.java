@@ -78,7 +78,11 @@ public class CrossClient {
                 long now = System.currentTimeMillis();
                 if (now - lastSend > 50) {
                     lastSend = now;
-                    if (sentInputs == 0) cs.sendMode(Protocol.MODE_PROTANKI);
+                    if (sentInputs == 0) {
+                        cs.sendMode(Protocol.MODE_PROTANKI);
+                        cs.sendKeymap(KeyCodes.defaultMap());
+                        cs.sendPing((int) now);
+                    }
                     // alternate turret stick right/left, then centred; movement via keys
                     float lx = (sentInputs % 3 == 0) ? 0.9f : ((sentInputs % 3 == 1) ? -0.9f : 0.05f);
                     int keys = (1 << KeyCodes.ACT_FORWARD);

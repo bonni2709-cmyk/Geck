@@ -24,6 +24,20 @@ public class RemoteActivity extends Activity implements ConnectionService.Observ
     private TextView editSelected, selSizeLabel, globalSizeLabel;
     private DeviceConfig cfg;
     private boolean finishedForDisconnect = false;
+    private final android.os.Handler rttHandler = new android.os.Handler();
+    private final Runnable rttUpdater = new Runnable() {
+        public void run() {
+            ConnectionService s = ConnectionService.instance();
+            if (s != null && s.state() == ConnectionService.ST_READY && statusBar != null) {
+                int rtt = s.lastRttMs();
+                if (rtt > 0) {
+                    statusBar.setText("● " + rtt + " мс");
+                    statusBar.setTextColor(Ui.ACCENT);
+                }
+            }
+            if (!isFinishing()) rttHandler.postDelayed(this, 500);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle b) {
@@ -244,6 +258,8 @@ public class RemoteActivity extends Activity implements ConnectionService.Observ
         super.onResume();
         Ui.immersive(this);
         ConnectionService.addObserver(this);
+        rttHandler.removeCallbacks(rttUpdater);
+        rttHandler.post(rttUpdater);
         ConnectionService s = ConnectionService.instance();
         boolean ready = s != null && s.state() == ConnectionService.ST_READY;
         remote.setConnected(ready);
@@ -260,6 +276,7 @@ public class RemoteActivity extends Activity implements ConnectionService.Observ
     protected void onPause() {
         super.onPause();
         ConnectionService.removeObserver(this);
+        rttHandler.removeCallbacks(rttUpdater);
         remote.setEditMode(false);
         editBar.setVisibility(View.GONE);
         remote.releaseAll();
